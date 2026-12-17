@@ -23,7 +23,9 @@ from vllm.entrypoints.generate.structured_decisions.serving import (
     ServingStructuredDecisions,
     parse_questions,
 )
+from vllm.entrypoints.openai.decisions.question_types import StructuredDecisionError
 from vllm.entrypoints.openai.decisions.strategies import (
+    DecisionLimits,
     LiquidD1Strategy,
     ReadContext,
     select_read_strategy,
@@ -43,6 +45,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 FIXTURES = Path(__file__).parents[3] / "e2e/generate/structured_decisions/fixtures"
 REFERENCE = json.loads((FIXTURES / "d1_2b_reference.json").read_text())
 TEXT_CASES = [c for c in REFERENCE["cases"] if c["image"] is None]
+MULTIPLE = next(c for c in TEXT_CASES if c["question"].get("multiple"))
 SET_REFERENCE = json.loads((FIXTURES / "d1_2b_set_reference.json").read_text())
 SET_CASES = SET_REFERENCE["cases"]
 IMAGE_CASES = [c for c in REFERENCE["cases"] if c["image"] is not None]
@@ -84,17 +87,20 @@ class D1Serving:
             self.request_ids.append(request_id)
             self.ranks.append(kwargs.get("data_parallel_rank"))
             label_ids = params.logprob_token_ids
+            last = len(prompt["prompt_token_ids"]) - 1
             rows = params.prompt_logprob_token_ids
             scores, prompt_logprobs = None, None
             if rows is not None:
                 rows = np.asarray(rows)
+                start = params.prompt_logprob_start
+                positions = np.arange(start, last)[:, None]
                 scores = np.where(
-                    rows >= 0, np.vectorize(self.logprob)(rows), -np.inf
+                    rows >= 0, np.vectorize(self.logprob)(rows, positions), -np.inf
                 ).astype(np.float32)
                 top = [int(r[np.argmax(s)]) for r, s in zip(rows, scores)]
-                start = params.prompt_logprob_start
                 prompt_logprobs = [None] * (start + 1) + [
-                    {t: Logprob(self.logprob(t), rank=1)} for t in top
+                    {t: Logprob(self.logprob(t, i), rank=1)}
+                    for i, t in enumerate(top, start)
                 ]
             yield RequestOutput(
                 request_id=request_id,
@@ -108,7 +114,9 @@ class D1Serving:
                         text="",
                         token_ids=[label_ids[0]],
                         cumulative_logprob=None,
-                        logprobs=[{t: Logprob(self.logprob(t)) for t in label_ids}],
+                        logprobs=[
+                            {t: Logprob(self.logprob(t, last)) for t in label_ids}
+                        ],
                         finish_reason="length",
                     )
                 ],
@@ -124,8 +132,8 @@ class D1Serving:
         self.serving = ServingStructuredDecisions(models, self.strategy)
 
     @staticmethod
-    def logprob(token_id: int) -> float:
-        return -1.0 - (token_id % 7) / 4
+    def logprob(token_id: int, position: int) -> float:
+        return -2.0 - ((token_id + position) % 12) / 4
 
     async def decide(
         self, case: dict, raw_request: Request | None = None
@@ -194,7 +202,8 @@ async def test_probabilities_go_through_the_calibration(request, serving, temper
     d1.requests.clear()
     response = await d1.decide(case)
     ((_, params),) = d1.requests
-    scores = [d1.logprob(t) / temperature for t in params.logprob_token_ids]
+    last = len(case["prompt_ids"]) - 1
+    scores = [d1.logprob(t, last) / temperature for t in params.logprob_token_ids]
     total = sum(math.exp(s) for s in scores)
     expected = [math.exp(s) / total for s in scores]
     got = list(response.answers["q"]["probabilities"].values())
@@ -289,10 +298,80 @@ async def test_packed_answers_are_read_at_their_slots(d1):
         assert sorted(int(t) for t in row if t >= 0) == sorted(
             t for g in groups for t in g
         )
-        scores = [max(d1.logprob(t) for t in g) / TEMPERATURE for g in groups]
+        scores = [max(d1.logprob(t, slot) for t in g) / TEMPERATURE for g in groups]
         total = sum(math.exp(x) for x in scores)
         got = list(response.answers[name]["probabilities"].values())
         assert got == pytest.approx([math.exp(x) / total for x in scores], abs=1e-6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serving,expected",
+    [
+        ("d1", [0.75422493, 0.88503512, 0.41840625]),
+        ("uncalibrated", [0.73105858, 0.88079708, 0.43782350]),
+    ],
+)
+async def test_multiple_scores_each_marker_in_one_question(request, serving, expected):
+    d1 = request.getfixturevalue(serving)
+    d1.requests.clear()
+    response = await d1.decide(MULTIPLE)
+    ((_, params),) = d1.requests
+    assert params.extra_args == {PREFIX_LM_LEN: 85}
+    assert params.prompt_logprob_start == 77
+    rows = np.asarray(params.prompt_logprob_token_ids)
+    assert np.flatnonzero((rows >= 0).any(axis=1)).tolist() == [0, 4]
+    assert rows[0].tolist() == rows[4].tolist() == params.logprob_token_ids
+    masses = [
+        sum(math.exp(d1.logprob(t, slot)) for t in params.logprob_token_ids)
+        for slot in (77, 81, 84)
+    ]
+    assert response.diagnostics["q"].label_mass == pytest.approx(sum(masses) / 3)
+    assert response.diagnostics["q"].argmax_is_label
+    assert response.answers["q"] == {
+        "type": "choice",
+        "choices": ["billing", "delivery"],
+        "probabilities": pytest.approx(
+            dict(zip(MULTIPLE["question"]["criteria"], expected)), abs=1e-6
+        ),
+    }
+    assert response.usage.input_tokens == 85
+    assert response.usage.output_tokens == 1
+
+
+@pytest.mark.asyncio
+async def test_multiple_at_both_ends_of_a_pack(d1):
+    d1.requests.clear()
+    questions = {
+        "a": MULTIPLE["question"],
+        "b": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+        "c": MULTIPLE["question"],
+    }
+    response = await d1.decide({**MULTIPLE, "questions": questions})
+    ((prompt, params),) = d1.requests
+    assert params.extra_args[PREFIX_LM_SET]["questions"] == [
+        [21, 84],
+        [85, 108],
+        [109, 174],
+    ]
+    assert list(response.answers) == ["a", "b", "c"]
+    assert response.answers["a"]["choices"] == ["billing", "delivery"]
+    assert response.answers["b"]["type"] == "noul"
+    assert response.answers["c"]["choices"] == ["login"]
+    assert response.usage.input_tokens == len(prompt["prompt_token_ids"])
+
+
+def test_multiple_requires_a_supported_choice(d1):
+    request = StructuredDecisionRequest(
+        state=MULTIPLE["state"], questions={"q": MULTIPLE["question"]}
+    )
+    with pytest.raises(StructuredDecisionError, match="multiple"):
+        parse_questions(request, DecisionLimits(max_questions=64, max_options=26))
+    request = StructuredDecisionRequest(
+        state=MULTIPLE["state"], questions={"q": {"type": "noul", "multiple": True}}
+    )
+    with pytest.raises(StructuredDecisionError, match="multiple"):
+        parse_questions(request, d1.strategy.limits())
 
 
 @pytest.mark.asyncio

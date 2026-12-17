@@ -90,6 +90,18 @@ def test_choice_answer_shape():
 
 
 @pytest.mark.parametrize(
+    "probs,selected",
+    [
+        ([0.1, 0.49, 0.2], []),
+        ([0.8, 0.5, 0.9], ["billing", "outage", "other"]),
+    ],
+)
+def test_multiple_selects_every_option_at_or_above_half(probs, selected):
+    q = replace(choice(), multiple=True)
+    assert q.type.answer(q, probs, 0.5)["choices"] == selected
+
+
+@pytest.mark.parametrize(
     "qid,type_name,criteria,match",
     [
         ("", "choice", {"x": None, "y": None}, "non-empty"),

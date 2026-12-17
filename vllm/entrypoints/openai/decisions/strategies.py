@@ -117,6 +117,7 @@ class DecisionLimits:
     #: Whether a read scores each option by its label's token, so a question
     #: has at most as many options as its type has labels.
     labeled: bool = True
+    supports_multiple: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -853,7 +854,7 @@ class LiquidStrategy(NextTokenStrategy):
         return list(question.labels)
 
     def _label_groups(self, question: Question) -> list[list[int]]:
-        if question.type.name == "noul":
+        if question.type.name == "noul" or question.multiple:
             forms: list[Sequence[str]] = [("yes", "Yes", "YES"), ("no", "No", "NO")]
         elif question.type.name == "choice":
             forms = [(code, f" {code}") for code in self._codes(question)]
@@ -872,7 +873,16 @@ class LiquidStrategy(NextTokenStrategy):
 
     def _content(self, state: str, question: Question) -> str:
         q = question
-        if q.type.name == "choice":
+        if q.multiple:
+            lines = "\n".join(
+                f"{json.dumps(o.name, ensure_ascii=False)}: {o.description or o.name}"
+                for o in q.options
+            )
+            ask = (
+                f"{q.instructions}\n\nOptions:\n{lines}\n\n"
+                "Reply with yes or no for each option."
+            )
+        elif q.type.name == "choice":
             lines = "\n".join(
                 f"{code} {o.description or o.name.replace('_', ' ')}"
                 for code, o in zip(self._codes(q), q.options)
@@ -904,8 +914,8 @@ class LiquidStrategy(NextTokenStrategy):
 
 class LiquidD1Strategy(LiquidStrategy):
     """LiquidAI d1 models on LFM3-VL. Each read is one prompt the model reads
-    both ways, and its label scores go through the checkpoint's
-    `calibration.json` temperature, as its `runner.py` reads them. A zero-width
+    both ways. The checkpoint's `calibration.json` supplies temperatures for
+    single-slot answers and a table for multi-select probabilities. A zero-width
     space after the first character of a special token's text keeps the
     caller's text from closing the turn, as its `prompt.plain` does."""
 
@@ -924,6 +934,7 @@ class LiquidD1Strategy(LiquidStrategy):
         )
         self.temperatures: dict[str, float] = calibration.get("temperatures", {})
         self.default_temperature: float = calibration.get("default", 1.0)
+        self.multiple_table = calibration.get("tables", {}).get("multiple")
         tokenizer = self._tokenizer()
         added = getattr(tokenizer, "added_tokens_decoder", {}).values()
         specials = {
@@ -941,13 +952,48 @@ class LiquidD1Strategy(LiquidStrategy):
             set_size = getattr(hf_config, "d1_set_size", None) or 4
             self.set_size = min(set_size, MAX_SET_QUESTIONS)
 
+    def limits(self) -> DecisionLimits:
+        return replace(super().limits(), supports_multiple=True)
+
     def _content(self, state: str, question: Question) -> str:
-        content, n = super()._content(state, question), 1
+        return self._plain(super()._content(state, question))
+
+    def _plain(self, content: str) -> str:
+        n = 1
         while n:
             content, n = self.specials.subn(
                 lambda m: f"{m[0][0]}\u200b{m[0][1:]}", content
             )
         return content
+
+    def _append_slots(self, ids: list[int], question: Question) -> list[int]:
+        """Append the assistant's option markers and locate their colon tokens."""
+        if not question.multiple:
+            return [len(ids) - 1]
+        markers = [
+            self._plain(json.dumps(o.name, ensure_ascii=False)) + ":"
+            for o in question.options
+        ]
+        tokenizer = self._tokenizer()
+        text = "\n".join(markers)
+        encoded = tokenizer(text, add_special_tokens=False)
+        if not encoded.encodings:
+            raise StructuredDecisionError("multiple requires a fast tokenizer")
+        # A colon can share a token with the following newline.
+        offsets = encoded.encodings[0].offsets
+        slots = []
+        start = 0
+        for marker in markers:
+            colon = start + len(marker) - 1
+            pos = encoded.char_to_token(colon)
+            if pos is None or text[colon + 1 : offsets[pos][1]].strip():
+                raise StructuredDecisionError(
+                    f"question {question.id!r}: cannot locate an option marker"
+                )
+            slots.append(len(ids) + pos)
+            start = colon + 2
+        ids.extend(encoded.input_ids)
+        return slots
 
     def _sampling_params(
         self, label_ids: list[int], prompt_ids: list[int]
@@ -985,7 +1031,7 @@ class LiquidD1Strategy(LiquidStrategy):
         media: Mapping[str, Sequence[str]] | None = None,
         data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
-        if self.set_size == 1:
+        if self.set_size == 1 and not any(q.multiple for q in questions):
             return await super().read(
                 questions,
                 instructions,
@@ -1037,8 +1083,8 @@ class LiquidD1Strategy(LiquidStrategy):
         """Questions after one state in one forward pass, laid out as the
         checkpoint's `attention.pack_set` lays them out: the first question as
         its lone prompt, then each further one as `QUESTION:` and its suffix,
-        each ending with the first prompt's assistant turn. Each answer is read
-        at its question's last token."""
+        each sharing the same assistant lead. Multi-select choices add a
+        yes/no slot per option within their question's range."""
         ((engine_input, ids),) = await self._prompts(
             read_request,
             [self._content(state, questions[0])],
@@ -1055,11 +1101,14 @@ class LiquidD1Strategy(LiquidStrategy):
 
         header = "QUESTION:\n" if state else ""
         state_len = len(ids) - len(suffix(questions[0], ""))
-        ranges = [[state_len, len(ids) - 1]]
-        for question in questions[1:]:
-            own = suffix(question, header)
-            ranges.append([len(ids), len(ids) + len(own) - 1])
-            ids = ids + own
+        ranges = []
+        slots = []
+        for i, question in enumerate(questions):
+            start = len(ids) if i else state_len
+            if i:
+                ids.extend(suffix(question, header))
+            slots.append(self._append_slots(ids, question))
+            ranges.append([start, len(ids) - 1])
         max_model_len = self.context.engine_client.model_config.max_model_len
         if len(ids) >= max_model_len:
             raise StructuredDecisionError(
@@ -1069,20 +1118,23 @@ class LiquidD1Strategy(LiquidStrategy):
 
         groups = [self._label_groups(q) for q in questions]
         flat = [[i for g in own for i in g] for own in groups]
-        slots = [end for _, end in ranges]
-        first = slots[0]
+        targets = [
+            (slot, own) for positions, own in zip(slots, flat) for slot in positions
+        ]
+        first = targets[0][0]
         params = self._sampling_params(flat[-1], ids)
-        if len(questions) > 1:
+        if len(targets) > 1:
             rows = np.full(
-                (len(ids) - 1 - first, max(len(f) for f in flat[:-1])),
+                (len(ids) - 1 - first, max(len(own) for _, own in targets[:-1])),
                 -1,
                 dtype=np.int32,
             )
-            for slot, own in zip(slots[:-1], flat[:-1]):
+            for slot, own in targets[:-1]:
                 rows[slot - first, : len(own)] = own
             params.prompt_logprobs = 1
             params.prompt_logprob_start = first
             params.prompt_logprob_token_ids = rows
+        if len(questions) > 1:
             question_set = {"state_len": state_len, "questions": ranges}
             if not prefix_lm_set(
                 SamplingParams(extra_args={PREFIX_LM_SET: question_set}), ids
@@ -1107,41 +1159,51 @@ class LiquidD1Strategy(LiquidStrategy):
             data_parallel_rank=data_parallel_rank,
         )
         result = label_read.result
-        reads = []
-        for n, (question, slot, own) in enumerate(zip(questions, slots, flat)):
-            temperature = self._temperature(question)
-            if n == len(questions) - 1:
-                reads.append(
-                    self._question_read(
-                        result,
-                        groups[n],
-                        label_read.logprobs,
-                        usage=n == 0,
-                        temperature=temperature,
-                    )
+
+        def read_slot(n: int, slot: int, temperature: float) -> QuestionRead:
+            if slot == len(ids) - 1:
+                return self._question_read(
+                    result,
+                    groups[n],
+                    label_read.logprobs,
+                    usage=False,
+                    temperature=temperature,
                 )
-                continue
             scored = result.prompt_token_id_logprobs
             if scored is None or result.prompt_logprobs is None:
                 raise StructuredDecisionError("the packed read returned no slot scores")
+            own = flat[n]
             row = scored[slot - first, : len(own)].tolist()
             values = iter(row)
             best = [max(next(values) for _ in g) / temperature for g in groups[n]]
             top = result.prompt_logprobs[slot + 1] or {}
+            return QuestionRead(
+                probs=label_softmax(best),
+                label_mass=sum(math.exp(x) for x in row),
+                argmax_is_label=any(lp.rank == 1 and t in own for t, lp in top.items()),
+            )
+
+        reads = []
+        for n, question in enumerate(questions):
+            if not question.multiple:
+                reads.append(read_slot(n, slots[n][0], self._temperature(question)))
+                continue
+            options = [read_slot(n, slot, 1.0) for slot in slots[n]]
+            probs = [o.probs[0] for o in options]
+            if self.multiple_table:
+                raw, calibrated = zip(*self.multiple_table)
+                probs = np.interp(probs, raw, calibrated).tolist()
             reads.append(
                 QuestionRead(
-                    probs=label_softmax(best),
-                    label_mass=sum(math.exp(x) for x in row),
-                    argmax_is_label=any(
-                        lp.rank == 1 and t in own for t, lp in top.items()
-                    ),
+                    probs=probs,
+                    label_mass=sum(o.label_mass for o in options) / len(options),
+                    argmax_is_label=all(o.argmax_is_label for o in options),
                 )
             )
-        if len(questions) > 1:
-            reads[0].input_tokens = len(result.prompt_token_ids or ())
-            reads[0].output_tokens = len(result.outputs[0].token_ids)
-            reads[0].cached_tokens = result.num_cached_tokens or 0
-            reads[0].cache_write_tokens = result.num_cache_creation_tokens or 0
+        reads[0].input_tokens = len(result.prompt_token_ids or ())
+        reads[0].output_tokens = len(result.outputs[0].token_ids)
+        reads[0].cached_tokens = result.num_cached_tokens or 0
+        reads[0].cache_write_tokens = result.num_cache_creation_tokens or 0
         return reads
 
 

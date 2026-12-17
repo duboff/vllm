@@ -75,7 +75,8 @@ def test_probabilities_match_the_checkpoint(server, case):
     ids=[c["name"] for c in CASES if c["question"]["type"] == "choice"],
 )
 def test_pick_matches_the_checkpoint(server, case):
-    assert decide(server, case)["choice"] == case["answer"]["choice"]
+    key = "choices" if case["question"].get("multiple") else "choice"
+    assert decide(server, case)[key] == case["answer"][key]
 
 
 SET_REFERENCE = json.loads((FIXTURES / "d1_2b_set_reference.json").read_text())

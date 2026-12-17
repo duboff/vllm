@@ -43,6 +43,11 @@ def parse_questions(
             raise StructuredDecisionError(
                 f"question {qid!r}: unknown field(s) {sorted(spec.model_extra)}"
             )
+        if spec.multiple and (spec.type != "choice" or not limits.supports_multiple):
+            raise StructuredDecisionError(
+                f"question {qid!r}: multiple requires a choice on a model "
+                "that supports multi-select"
+            )
         questions.append(
             build_question(
                 qid,
@@ -52,6 +57,7 @@ def parse_questions(
                 limits.max_options,
                 labeled=limits.labeled,
                 question_types=question_types,
+                multiple=spec.multiple,
             )
         )
     return questions
