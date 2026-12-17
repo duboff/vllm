@@ -44,6 +44,7 @@ class Question:
     #: The request's instructions and criteria as sent. Holds dicts, so it is
     #: left out of equality and hashing.
     raw: tuple[Any, Any] | None = field(default=None, compare=False, repr=False)
+    multiple: bool = False
 
 
 class QuestionType(ABC):
@@ -60,7 +61,8 @@ class QuestionType(ABC):
         self, question: Question, probs: list[float], label_mass: float
     ) -> dict[str, Any]:
         """The answer for `question`. `probs[i]` is the probability of
-        `question.labels[i]` among the labels, and the list sums to 1.
+        `question.labels[i]` among the labels, or the independent probability
+        of selecting option i for a multi-select choice.
         `label_mass` is the labels' total probability over the vocabulary."""
 
     def reply_line(self, label: str, option: Option) -> str:
@@ -113,6 +115,7 @@ def build_question(
     max_options: int,
     labeled: bool = True,
     question_types: Mapping[str, QuestionType] | None = None,
+    multiple: bool = False,
 ) -> Question:
     if not qid:
         raise StructuredDecisionError("question ids must be non-empty")
@@ -138,6 +141,7 @@ def build_question(
         options=tuple(options),
         labels=qtype.label_set[: len(options)],
         raw=(raw_instructions, criteria),
+        multiple=multiple,
     )
 
 
@@ -155,8 +159,8 @@ def label_softmax(logprobs: list[float]) -> list[float]:
 
 @register_question_type
 class ChoiceQuestion(QuestionType):
-    """Pick one option. `criteria` maps each option name to a description,
-    or to null."""
+    """Pick one option or select independently when `multiple` is set.
+    `criteria` maps each option name to a description or null."""
 
     name = "choice"
 
@@ -174,11 +178,18 @@ class ChoiceQuestion(QuestionType):
     def answer(
         self, question: Question, probs: list[float], label_mass: float
     ) -> dict[str, Any]:
+        probabilities = {a.name: p for a, p in zip(question.options, probs)}
+        if question.multiple:
+            return {
+                "type": self.name,
+                "choices": [name for name, p in probabilities.items() if p >= 0.5],
+                "probabilities": probabilities,
+            }
         top = argmax(probs)
         return {
             "type": self.name,
             "choice": question.options[top].name,
-            "probabilities": {a.name: p for a, p in zip(question.options, probs)},
+            "probabilities": probabilities,
             # The chosen label's probability over the whole vocabulary, so a
             # read that mostly wanted a non-label token reports low confidence.
             "confidence": probs[top] * label_mass,

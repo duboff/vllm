@@ -16,6 +16,9 @@ class QuestionSpec(OpenAIBaseModel):
     type: str
     instructions: Any = None
     criteria: Any = None
+    multiple: StrictBool = Field(
+        default=False, description="Select zero or more options on supported choices."
+    )
 
 
 class StructuredDecisionRequest(OpenAIBaseModel):

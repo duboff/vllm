@@ -73,6 +73,7 @@ question prefills only its own text, then reads one token.
 | type | criteria | answer |
 | --- | --- | --- |
 | `choice` | map of option name to a description or `null` | `choice`, `probabilities` by option name, `confidence` |
+| `choice` with `"multiple": true` (d1-2B) | same as `choice` | `choices`, independent `probabilities` by option name |
 | `noul` | `null`, or an object with optional `true` and `false` descriptions | `noul` (probability of yes), `probabilities`, `confidence` |
 | `score` | ordered list of level names | `score` (expected 0-indexed level), `legend`, `probabilities` by level index, `confidence` |
 
@@ -473,10 +474,15 @@ vllm serve LiquidAI/d1-2B --logprobs-mode raw_logprobs
   and itself. Answers match `model.system_one()` at its default `set_size`.
   A checkpoint with `d1_attention: prompt` reads each question in its own
   pass.
-- Label scores are divided by the temperature in the checkpoint's
-  `calibration.json`; without the file they are used as they are.
-- `noul`, `choice` and `score` are served. Multi-select choices and the
-  reference's text, number, date, estimate and box questions are not.
+- `noul`, single-select `choice` and `score` use the temperature in the
+  checkpoint's `calibration.json`. Without the file, scores are used as they are.
+- Set `"multiple": true` on a `choice` to read one yes/no decision per option
+  in the same question. Each entry in `probabilities` is an independent yes
+  probability, calibrated with `tables.multiple` when available. `choices`
+  lists the options at or above 0.5 in request order and can be empty.
+  Diagnostics report the mean `label_mass` across options and set
+  `argmax_is_label` to true when every option's top token is a yes/no label.
+- The reference's text, number, date, estimate and box questions are unsupported.
 - `score` is the expected level, as for every model on this page; the
   reference defaults to the median level. The per-level probabilities are
   returned, so either can be computed.
